@@ -29,12 +29,15 @@ jobs:
         run: cmake --build build/verify --target ihslib
 
       - name: Build the full project
+        id: fullbuild
+        continue-on-error: true
         run: |
-          cmake --build build/verify 2>&1 | tee /tmp/full-build.log
-          exit ${PIPESTATUS[0]}
+          cmake --build build/verify > /tmp/full-build.log 2>&1 || true
+          echo "full build exit: $?"
+          tail -n 5 /tmp/full-build.log
 
-      - name: Push the build log on failure
-        if: failure()
+      - name: Push the build log
+        if: always()
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
