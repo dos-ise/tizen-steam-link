@@ -1,0 +1,285 @@
+Offer PyroWave, Steam's wavelet codec, as another video codec.
+
+Valve added PyroWave to Steam Remote Play in the Steam client's October 2026
+beta (k_EStreamVideoCodecPyrowave = 9, with enable_video_pyrowave = 35 in
+CStreamingClientConfig). ihslib's copy of the protocol predates it, so both go
+out as unknown fields, as the FEC and supported_video_codecs fields do.
+
+IHS_SessionConfig gains enablePyroWave. When it is set, the client lists
+PyroWave first in the supported_video_codecs caps (15), sets
+enable_video_pyrowave (35), and picks PyroWave from the host's offered codecs
+before HEVC and H.264. The video channel appends the reassembled frame as it
+arrived: PyroWave frames stand alone, so there is nothing to escape or prefix
+as for the Annex-B NALs of H.264 and HEVC. The app decodes the frames with
+emberwave on WebGPU and shows them on a canvas.
+
+The remaining PyroWave knobs Steam's protocol carries (pyrowave_quality_modifier
+38, pyrowave_yuv444 39, pyrowave_bitrate_kbps 40) are not wired up yet.
+
+diff --git a/include/ihslib/session.h b/include/ihslib/session.h
+index 7e271c0..ca5d616 100644
+--- a/include/ihslib/session.h
++++ b/include/ihslib/session.h
+@@ -49,6 +49,12 @@ typedef struct IHS_SessionInfo {
+ typedef struct IHS_SessionConfig {
+     bool enableAudio;
+     bool enableHevc;
++    /**
++     * The client can decode PyroWave, Steam's wavelet codec (Remote Play, October 2026 beta), with
++     * emberwave on WebGPU. Steam sends it when the host offers it and this is set, and
++     * IHS_StreamVideoConfig.codec says it chose it.
++     */
++    bool enablePyroWave;
+     /** Ask the host for forward error correction on video, so a lost packet can be rebuilt. */
+     bool enableFec;
+     /**
+@@ -151,11 +157,11 @@ void IHS_SessionSetVideoCallbacks(IHS_Session *session, const IHS_StreamVideoCal
+ void IHS_SessionSetInputCallbacks(IHS_Session *session, const IHS_StreamInputCallbacks *callbacks, void *context);
+ 
+ /**
+- * Register microphone (client → server) callbacks. Setting non-NULL callbacks here
++ * Register microphone (client â†’ server) callbacks. Setting non-NULL callbacks here
+  * advertises the `enable_microphone_streaming` capability to the server during
+  * negotiation; the server may then issue Start/Stop microphone control messages.
+  *
+- * Must be called before IHS_SessionConnect — capability negotiation happens once and
++ * Must be called before IHS_SessionConnect â€” capability negotiation happens once and
+  * cannot be re-advertised mid-session.
+  */
+ void IHS_SessionSetMicrophoneCallbacks(IHS_Session *session, const IHS_StreamMicrophoneCallbacks *callbacks,
+@@ -176,7 +182,7 @@ bool IHS_SessionSendMicrophoneData(IHS_Session *session, const uint8_t *data, si
+  * One of the four client-owned stages of a video frame's lifecycle that the
+  * application reports back to ihslib via IHS_SessionReportVideoFrameStage.
+  * Values match Steam's EStreamFrameEvent so the wire encoding is a direct
+- * cast — do not renumber.
++ * cast â€” do not renumber.
+  */
+ typedef enum IHS_VideoFrameStage {
+     IHS_VideoFrameStageDecodeBegin = 14,
+@@ -187,7 +193,7 @@ typedef enum IHS_VideoFrameStage {
+ 
+ /**
+  * Per-frame outcome reported by the application. Values match Steam's
+- * EStreamFrameResult — do not renumber.
++ * EStreamFrameResult â€” do not renumber.
+  */
+ typedef enum IHS_VideoFrameResult {
+     IHS_VideoFrameResultPending = 0,
+diff --git a/include/ihslib/video.h b/include/ihslib/video.h
+index fe705a7..37a722b 100644
+--- a/include/ihslib/video.h
++++ b/include/ihslib/video.h
+@@ -41,6 +41,8 @@ typedef enum IHS_StreamVideoCodec {
+     IHS_StreamVideoCodecHEVC = 5,
+     IHS_StreamVideoCodecORBX1 = 6,
+     IHS_StreamVideoCodecORBX2 = 7,
++    IHS_StreamVideoCodecAV1 = 8,
++    IHS_StreamVideoCodecPyroWave = 9,
+ } IHS_StreamVideoCodec;
+ 
+ /** The video stream's colorspace, as Steam names it (EStreamColorspace). */
+@@ -75,7 +77,7 @@ typedef enum IHS_StreamVideoSubmitResult {
+ } IHS_StreamVideoSubmitResult;
+ 
+ /**
+- * Bitmask matching Steam's EStreamFramerateLimiter — accompanies the framerate
++ * Bitmask matching Steam's EStreamFramerateLimiter â€” accompanies the framerate
+  * set by setTargetFramerate so the client can surface why the host clamped.
+  * Bit 0x20 (SlowGame) is stripped by Steam before reporting; ihslib does the
+  * same so callers see only externally-meaningful reasons.
+@@ -116,7 +118,7 @@ typedef struct IHS_StreamVideoCallbacks {
+ 
+     /**
+      * Informational notification that the host has applied a quality preset
+-     * override. Steam's own client does NOT clamp its decoder on receipt —
++     * override. Steam's own client does NOT clamp its decoder on receipt â€”
+      * the effective bitrate/framerate arrive separately via the setTarget*
+      * callbacks. Surface this for UI / telemetry only. May be NULL.
+      */
+@@ -124,7 +126,7 @@ typedef struct IHS_StreamVideoCallbacks {
+ 
+     /**
+      * Informational notification that the host has applied a bitrate
+-     * override. Like setQualityOverride, NOT a hard cap — do not enforce
++     * override. Like setQualityOverride, NOT a hard cap â€” do not enforce
+      * it on the decoder, since setTargetBitrate will deliver the
+      * post-override rate. `value == 0` means override cleared. May be NULL.
+      */
+diff --git a/src/session/channels/ch_control_negotiation.c b/src/session/channels/ch_control_negotiation.c
+index f6e54b5..38dab58 100644
+--- a/src/session/channels/ch_control_negotiation.c
++++ b/src/session/channels/ch_control_negotiation.c
+@@ -96,7 +96,16 @@ static void OnNegotiationInit(IHS_SessionChannel *channel, const CNegotiationIni
+             }
+         }
+     }
+-    if (ihsConf.enableHevc) {
++    if (ihsConf.enablePyroWave) {
++        for (int i = 0; i < message->n_supported_video_codecs; i++) {
++            EStreamVideoCodec codec = message->supported_video_codecs[i];
++            if (codec == k_EStreamVideoCodecPyrowave) {
++                videoCodec = codec;
++                break;
++            }
++        }
++    }
++    if (videoCodec == IHS_StreamVideoCodecNone && ihsConf.enableHevc) {
+         for (int i = 0; i < message->n_supported_video_codecs; i++) {
+             EStreamVideoCodec codec = message->supported_video_codecs[i];
+             if (codec == k_EStreamVideoCodecHEVC) {
+@@ -174,13 +183,25 @@ static void OnNegotiationInit(IHS_SessionChannel *channel, const CNegotiationIni
+ 
+     clientConfig.controller_overlay_hotkey = "auto";
+ 
+-    // enable_unreliable_fec (25) is newer than ihslib's copy of the protocol. protobuf-c packs
+-    // unknown fields as they are, so it goes out that way.
+-    uint8_t fecOn = 1;
+-    ProtobufCMessageUnknownField fecField = {25, PROTOBUF_C_WIRE_TYPE_VARINT, 1, &fecOn};
++    // enable_unreliable_fec (25) and enable_video_pyrowave (35) are newer than ihslib's copy of
++    // the protocol. protobuf-c packs unknown fields as they are, so they go out that way.
++    uint8_t fecOn = 1, pyrowaveOn = 1;
++    ProtobufCMessageUnknownField clientConfigFields[2] = {
++            {25, PROTOBUF_C_WIRE_TYPE_VARINT, 1, &fecOn},
++            {35, PROTOBUF_C_WIRE_TYPE_VARINT, 1, &pyrowaveOn},
++    };
++    int nClientConfigFields = 0;
+     if (ihsConf.enableFec) {
+-        clientConfig.base.n_unknown_fields = 1;
+-        clientConfig.base.unknown_fields = &fecField;
++        clientConfigFields[nClientConfigFields++] =
++                (ProtobufCMessageUnknownField) {25, PROTOBUF_C_WIRE_TYPE_VARINT, 1, &fecOn};
++    }
++    if (ihsConf.enablePyroWave) {
++        clientConfigFields[nClientConfigFields++] =
++                (ProtobufCMessageUnknownField) {35, PROTOBUF_C_WIRE_TYPE_VARINT, 1, &pyrowaveOn};
++    }
++    if (nClientConfigFields > 0) {
++        clientConfig.base.n_unknown_fields = nClientConfigFields;
++        clientConfig.base.unknown_fields = clientConfigFields;
+     }
+ 
+     CStreamingClientCaps clientCaps = CSTREAMING_CLIENT_CAPS__INIT;
+@@ -212,17 +233,25 @@ static void OnNegotiationInit(IHS_SessionChannel *channel, const CNegotiationIni
+     // supported_video_codecs (15) is newer than ihslib's copy of the protocol, where the caps only
+     // have supports_video_hevc, which current Steam marks obsolete. Repeated, unpacked: one
+     // unknown field per codec, the preferred one first.
+-    uint8_t h264 = k_EStreamVideoCodecH264, hevc = k_EStreamVideoCodecHEVC;
+-    ProtobufCMessageUnknownField codecFields[2] = {
++    uint8_t h264 = k_EStreamVideoCodecH264, hevc = k_EStreamVideoCodecHEVC,
++            pyrowave = k_EStreamVideoCodecPyrowave;
++    ProtobufCMessageUnknownField codecFields[3] = {
++            {15, PROTOBUF_C_WIRE_TYPE_VARINT, 1, &pyrowave},
+             {15, PROTOBUF_C_WIRE_TYPE_VARINT, 1, &hevc},
+             {15, PROTOBUF_C_WIRE_TYPE_VARINT, 1, &h264},
+     };
+-    if (ihsConf.enableHevc) {
++    if (ihsConf.enablePyroWave && ihsConf.enableHevc) {
++        clientCaps.base.n_unknown_fields = 3;
++        clientCaps.base.unknown_fields = codecFields;
++    } else if (ihsConf.enablePyroWave) {
+         clientCaps.base.n_unknown_fields = 2;
+         clientCaps.base.unknown_fields = codecFields;
++    } else if (ihsConf.enableHevc) {
++        clientCaps.base.n_unknown_fields = 2;
++        clientCaps.base.unknown_fields = &codecFields[1];
+     } else {
+         clientCaps.base.n_unknown_fields = 1;
+-        clientCaps.base.unknown_fields = &codecFields[1];
++        clientCaps.base.unknown_fields = &codecFields[2];
+     }
+ 
+     CNegotiationSetConfigMsg response = CNEGOTIATION_SET_CONFIG_MSG__INIT;
+diff --git a/src/session/channels/video/CMakeLists.txt b/src/session/channels/video/CMakeLists.txt
+index 00649ae..cc79272 100644
+--- a/src/session/channels/video/CMakeLists.txt
++++ b/src/session/channels/video/CMakeLists.txt
+@@ -1,5 +1,6 @@
+ target_sources(ihslib PRIVATE
+         frame_h264.c
+         frame_hevc.c
++        frame_pyrowave.c
+         partial_frames.c
+         ch_data_video.c)
+\ No newline at end of file
+diff --git a/src/session/channels/video/ch_data_video.c b/src/session/channels/video/ch_data_video.c
+index c4779cb..b8a7738 100644
+--- a/src/session/channels/video/ch_data_video.c
++++ b/src/session/channels/video/ch_data_video.c
+@@ -42,6 +42,7 @@
+ 
+ #include "frame_h264.h"
+ #include "frame_hevc.h"
++#include "frame_pyrowave.h"
+ 
+ typedef struct IHS_SessionChannelVideo {
+     IHS_SessionChannelData base;
+@@ -448,6 +449,9 @@ static void AppendToFrameBuffer(IHS_SessionChannelVideo *channel, const IHS_Buff
+         case IHS_StreamVideoCodecHEVC:
+             IHS_SessionVideoFrameAppendHEVC(&channel->frame.buffer, IHS_BufferPointer(data), data->size, header);
+             break;
++        case IHS_StreamVideoCodecPyroWave:
++            IHS_SessionVideoFrameAppendPyroWave(&channel->frame.buffer, IHS_BufferPointer(data), data->size, header);
++            break;
+         default: {
+             IHS_SessionLog(((IHS_SessionChannel *) channel)->session, IHS_LogLevelFatal, "Video",
+                            "Unsupported codec %u", channel->config.codec);
+diff --git a/src/session/channels/video/frame_pyrowave.c b/src/session/channels/video/frame_pyrowave.c
+new file mode 100644
+index 0000000..801b847
+--- /dev/null
++++ b/src/session/channels/video/frame_pyrowave.c
+@@ -0,0 +1,38 @@
++/*
++ *  _____  _   _  _____  _  _  _
++ * |_   _|| | | |/  ___|| |(_)| |     Steam
++ *   | |  | |_| |\ `--. | | _ | |__     In-Home
++ *   | |  |  _  | `--. \| || || '_ \      Streaming
++ *  _| |_ | | | |/\__/ /| || || |_) |       Library
++ *  \___/ \_| |_/\____/ |_||_||_.__/
++ *
++ * Copyright (c) 2022 Mariotaku <https://github.com/mariotaku>.
++ *
++ * This program is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 3 of the License, or (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public License
++ * along with this program. If not, see <http://www.gnu.org/licenses/>.
++ *
++ */
++
++#include "frame_pyrowave.h"
++#include "ch_data_video.h"
++
++// PyroWave frames stand alone: no frame refers to another, and the frame's packets are already
++// the codec's bitstream, so there is nothing to escape or prefix as for the Annex-B NALs of
++// H.264 and HEVC. The reassembled frame goes to the decoder as it arrived. (Steam's own
++// packetization of PyroWave over Remote Play is not public; this is the shape the self-contained
++// frames imply, and the decoder takes the frame whole.)
++void IHS_SessionVideoFrameAppendPyroWave(IHS_Buffer *buffer, const uint8_t *data, size_t len,
++                                         const IHS_VideoFrameHeader *header) {
++    (void) header;
++    IHS_BufferAppendMem(buffer, data, len);
++}
+\ No newline at end of file
+diff --git a/src/session/channels/video/frame_pyrowave.h b/src/session/channels/video/frame_pyrowave.h
+new file mode 100644
+index 0000000..0fb7881
+--- /dev/null
++++ b/src/session/channels/video/frame_pyrowave.h
+@@ -0,0 +1,8 @@
++#pragma once
++
++
++#include "session/channels/channel.h"
++#include "ch_data_video.h"
++
++void IHS_SessionVideoFrameAppendPyroWave(IHS_Buffer *buffer, const uint8_t *data, size_t len,
++                                         const IHS_VideoFrameHeader *header);
+\ No newline at end of file
