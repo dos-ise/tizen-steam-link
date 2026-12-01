@@ -1,9 +1,10 @@
 ﻿name: Verify ihslib build
 
-# Builds this repo (full project, as the Test workflow does) and, on failure,
-# pushes the build log to the ihslib-verify-log branch so it can be read from
-# networks that cannot reach the runner's log store. Also builds only the
-# ihslib target to isolate a patch. Triggered by pushing to ihslib-verify.
+# Builds this repo (full project, as the Test workflow does) and runs the
+# tests; on failure, pushes the build and test logs to the ihslib-verify-log
+# branch so they can be read from networks that cannot reach the runner's log
+# store. Also builds only the ihslib target to isolate a patch. Triggered by
+# pushing to ihslib-verify.
 on:
   workflow_dispatch:
   push:
@@ -33,21 +34,27 @@ jobs:
         continue-on-error: true
         run: |
           cmake --build build/verify > /tmp/full-build.log 2>&1 || true
-          echo "full build exit: $?"
-          tail -n 5 /tmp/full-build.log
 
-      - name: Push the build log
+      - name: Run the tests
+        id: tests
+        continue-on-error: true
+        run: |
+          ctest --test-dir build/verify --output-on-failure > /tmp/test.log 2>&1 || true
+          tail -n 30 /tmp/test.log
+
+      - name: Push the logs
         if: always()
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           rm -rf /tmp/logdist && mkdir -p /tmp/logdist
-          cp /tmp/full-build.log /tmp/logdist/build.log 2>/dev/null || echo "no log" > /tmp/logdist/build.log
+          cp /tmp/full-build.log /tmp/logdist/build.log 2>/dev/null || echo "no build log" > /tmp/logdist/build.log
+          cp /tmp/test.log /tmp/logdist/test.log 2>/dev/null || echo "no test log" > /tmp/logdist/test.log
           cd /tmp/logdist
           git init -b ihslib-verify-log
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add .
-          git commit -m "build log"
+          git commit -m "logs"
           git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/dos-ise/tizen-steam-link.git"
           git push --force origin ihslib-verify-log
