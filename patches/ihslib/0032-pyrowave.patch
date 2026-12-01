@@ -105,6 +105,21 @@ index fe705a7..37a722b 100644
       * it on the decoder, since setTargetBitrate will deliver the
       * post-override rate. `value == 0` means override cleared. May be NULL.
       */
+diff --git a/src/protobuf/remoteplay.pb-c.h b/src/protobuf/remoteplay.pb-c.h
+index 500b301..2cd6266 100644
+--- a/src/protobuf/remoteplay.pb-c.h
++++ b/src/protobuf/remoteplay.pb-c.h
+@@ -271,7 +271,9 @@ typedef enum _EStreamVideoCodec {
+   k_EStreamVideoCodecH264 = 4,
+   k_EStreamVideoCodecHEVC = 5,
+   k_EStreamVideoCodecORBX1 = 6,
+-  k_EStreamVideoCodecORBX2 = 7
++  k_EStreamVideoCodecORBX2 = 7,
++  k_EStreamVideoCodecAV1 = 8,
++  k_EStreamVideoCodecPyrowave = 9
+     PROTOBUF_C__FORCE_ENUM_TO_BE_INT_SIZE(ESTREAM_VIDEO_CODEC)
+ } EStreamVideoCodec;
+ typedef enum _EStreamQualityPreference {
 diff --git a/src/session/channels/ch_control_negotiation.c b/src/session/channels/ch_control_negotiation.c
 index f6e54b5..38dab58 100644
 --- a/src/session/channels/ch_control_negotiation.c
