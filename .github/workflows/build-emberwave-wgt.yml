@@ -1,9 +1,11 @@
-name: Build emberwave web
+﻿name: Build emberwave WGT
 
-# Builds the emberwave browser player (with-developer/emberwave) into web/pkg/
-# and uploads it as an artifact, so that the benchmark can be packaged as a
-# Tizen WGT. Run by hand with the workflow_dispatch button, or by pushing to
-# a branch named emberwave-build.
+# Builds the emberwave browser player (with-developer/emberwave), signs and
+# packages it as a Tizen WGT with the Tizen Studio CLI (as GB-EMU_Tizen's
+# release workflow does), and pushes the WGT to the emberwave-dist branch:
+# the runner's artifact store is not reachable from every network, a git
+# fetch is. Run by hand with workflow_dispatch, or by pushing to a branch
+# named emberwave-build.
 on:
   workflow_dispatch:
   push:
@@ -12,28 +14,97 @@ on:
 jobs:
   build:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     steps:
+      - uses: actions/checkout@v5
+        with:
+          path: app
+
       - uses: actions/checkout@v5
         with:
           repository: with-developer/emberwave
           ref: main
+          path: emberwave
 
       - name: Install Rust with the wasm target
+        working-directory: emberwave
         run: |
           rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown --no-self-update
           rustup default stable
 
       - name: Install wasm-bindgen-cli at the lock file's version
+        working-directory: emberwave
         run: |
           version=$(awk '/^name = "wasm-bindgen"$/ { getline; gsub(/"/, "", $3); print $3 }' Cargo.lock)
           cargo install wasm-bindgen-cli --version "$version" --locked
 
       - name: Build the browser player
+        working-directory: emberwave
         run: scripts/build_web.sh
 
-      - name: Upload the web directory
-        uses: actions/upload-artifact@v4
-        with:
-          name: emberwave-web
-          path: web/
-          if-no-files-found: error
+      # Tizen 5.5 (2020 sets) runs Chromium 69, which has no optional
+      # chaining or logical assignment; lower the module's JS so that even
+      # such a TV shows the benchmark's "no WebGPU" message instead of a
+      # syntax error.
+      - name: Lower the module's JS for older Chromium
+        working-directory: emberwave/web/pkg
+        run: |
+          npm init -y >/dev/null
+          npm install --no-audit --no-fund esbuild@0.24.0 >/dev/null
+          npx esbuild emberwave_web.js --target=chrome69 --format=esm \
+            --allow-overwrite --log-level=warning --outfile=emberwave_web.js
+
+      - name: Install Tizen Studio CLI
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends expect default-jre
+          wget -nv -O tizen-studio.bin "https://download.tizen.org/sdk/Installer/tizen-studio_6.1/web-cli_Tizen_Studio_6.1_ubuntu-64.bin"
+          chmod a+x tizen-studio.bin
+          ./tizen-studio.bin --accept-license --no-java-check "$HOME/tizen-studio"
+          echo "$HOME/tizen-studio/tools/ide/bin:$HOME/tizen-studio/tools" >> "$GITHUB_PATH"
+
+      - name: Prepare the certificate and security profile
+        run: |
+          tizen certificate -a emberwave -f emberwave -p 1234
+          tizen security-profiles add -n emberwave -a "$HOME/tizen-studio-data/keystore/author/emberwave.p12" -p 1234
+          # Package without gnome-keyring, as GB-EMU_Tizen does.
+          sed -i "s|$HOME/tizen-studio-data/keystore/author/emberwave.pwd||" "$HOME/tizen-studio-data/profile/profiles.xml"
+          sed -i "s|$HOME/tizen-studio-data/tools/certificate-generator/certificates/distributor/tizen-distributor-signer.pwd|tizenpkcs12passfordsigner|" "$HOME/tizen-studio-data/profile/profiles.xml"
+
+      - name: Assemble the widget
+        run: |
+          mkdir -p widget/pkg
+          cp emberwave/web/bench.html widget/index.html
+          cp emberwave/web/bench.js widget/
+          cp emberwave/web/pkg/emberwave_web.js widget/pkg/
+          cp emberwave/web/pkg/emberwave_web_bg.wasm widget/pkg/
+          cp app/tools/emberwave-bench/config.xml widget/
+          cp app/tools/emberwave-bench/icon.png widget/
+
+      - name: Sign and package the widget
+        run: |
+          echo 'set timeout -1
+          spawn tizen package -t wgt -- widget
+          expect "Author password:"
+          send -- "1234\r"
+          expect "Yes: (Y), No: (N) ?"
+          send -- "N\r"
+          expect eof' | expect
+          mv widget/*.wgt EmberwaveBenchmark.wgt
+          ls -la EmberwaveBenchmark.wgt
+
+      - name: Push the WGT to the emberwave-dist branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          rm -rf /tmp/dist && mkdir -p /tmp/dist
+          cp EmberwaveBenchmark.wgt /tmp/dist/
+          cd /tmp/dist
+          git init -b emberwave-dist
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .
+          git commit -m "emberwave benchmark WGT"
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/dos-ise/tizen-steam-link.git"
+          git push --force origin emberwave-dist
