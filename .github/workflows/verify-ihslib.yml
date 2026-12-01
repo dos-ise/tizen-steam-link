@@ -1,8 +1,9 @@
-name: Verify ihslib build
+﻿name: Verify ihslib build
 
-# Builds only the ihslib target of this repo, with all patches applied, to
-# verify a patch compiles without running the whole project's CI. Triggered
-# by pushing to a branch named ihslib-verify, or by hand.
+# Builds this repo (full project, as the Test workflow does) and, on failure,
+# pushes the build log to the ihslib-verify-log branch so it can be read from
+# networks that cannot reach the runner's log store. Also builds only the
+# ihslib target to isolate a patch. Triggered by pushing to ihslib-verify.
 on:
   workflow_dispatch:
   push:
@@ -11,6 +12,8 @@ on:
 jobs:
   build:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v5
 
@@ -24,3 +27,24 @@ jobs:
 
       - name: Build the ihslib target
         run: cmake --build build/verify --target ihslib
+
+      - name: Build the full project
+        run: |
+          cmake --build build/verify 2>&1 | tee /tmp/full-build.log
+          exit ${PIPESTATUS[0]}
+
+      - name: Push the build log on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          rm -rf /tmp/logdist && mkdir -p /tmp/logdist
+          cp /tmp/full-build.log /tmp/logdist/build.log 2>/dev/null || echo "no log" > /tmp/logdist/build.log
+          cd /tmp/logdist
+          git init -b ihslib-verify-log
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .
+          git commit -m "build log"
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/dos-ise/tizen-steam-link.git"
+          git push --force origin ihslib-verify-log
