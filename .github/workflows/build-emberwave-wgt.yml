@@ -1,0 +1,39 @@
+name: Build emberwave web
+
+# Builds the emberwave browser player (with-developer/emberwave) into web/pkg/
+# and uploads it as an artifact, so that the benchmark can be packaged as a
+# Tizen WGT. Run by hand with the workflow_dispatch button, or by pushing to
+# a branch named emberwave-build.
+on:
+  workflow_dispatch:
+  push:
+    branches: [emberwave-build]
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: with-developer/emberwave
+          ref: main
+
+      - name: Install Rust with the wasm target
+        run: |
+          rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown --no-self-update
+          rustup default stable
+
+      - name: Install wasm-bindgen-cli at the lock file's version
+        run: |
+          version=$(awk '/^name = "wasm-bindgen"$/ { getline; gsub(/"/, "", $3); print $3 }' Cargo.lock)
+          cargo install wasm-bindgen-cli --version "$version" --locked
+
+      - name: Build the browser player
+        run: scripts/build_web.sh
+
+      - name: Upload the web directory
+        uses: actions/upload-artifact@v4
+        with:
+          name: emberwave-web
+          path: web/
+          if-no-files-found: error
