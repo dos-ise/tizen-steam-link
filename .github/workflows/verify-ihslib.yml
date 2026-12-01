@@ -1,0 +1,26 @@
+name: Verify ihslib build
+
+# Builds only the ihslib target of this repo, with all patches applied, to
+# verify a patch compiles without running the whole project's CI. Triggered
+# by pushing to a branch named ihslib-verify, or by hand.
+on:
+  workflow_dispatch:
+  push:
+    branches: [ihslib-verify]
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build patch
+
+      - name: Configure
+        run: cmake -S . -B build/verify -G Ninja -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build the ihslib target
+        run: cmake --build build/verify --target ihslib
